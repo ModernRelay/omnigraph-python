@@ -12,10 +12,11 @@ from ._models import (
     AccessOutput,
     ChangeOutput,
     DiffOutput,
-    GraphBatchLoadOutput,
     HealthOutput,
-    IngestOutput,
+    IndexStatusReportOutput,
     LoadMode,
+    LoadOnError,
+    LoadReportOutput,
     ReadinessOutput,
     ReadOutput,
     SettingsRequest,
@@ -250,6 +251,17 @@ class Omnigraph:
             ),
         )
 
+    async def index_status(
+        self, *, branch: str | None = None, if_actor: str | None = None
+    ) -> IndexStatusReportOutput:
+        """Read the declared indexes of a branch at one snapshot (server 0.18+)."""
+        return cast(
+            IndexStatusReportOutput,
+            await self._t.request(
+                "GET", "/index-status", query={"branch": branch}, if_actor=if_actor
+            ),
+        )
+
     async def diff(
         self,
         from_: str,
@@ -308,20 +320,33 @@ class Omnigraph:
         branch: str | None = None,
         from_: str | None = None,
         mode: LoadMode | None = None,
+        on_error: LoadOnError | None = None,
+        max_rejected: int | None = None,
         if_actor: str | None = None,
-    ) -> GraphBatchLoadOutput:
-        """Load one bounded NDJSON batch as one graph commit. Without `from_`
-        the branch must exist. `merge` upserts by key; it is not request
-        deduplication, so reconcile an ambiguous outcome before retrying."""
+    ) -> LoadReportOutput:
+        """Load a bounded NDJSON batch. Without `from_` the branch must exist.
+
+        Server 0.18+ accepts `on_error="skip"` in append and merge modes.
+        A record fault then rejects just that line, up to `max_rejected`
+        (default 100). A set-level fault still refuses the entire load.
+        Check `status` and `rejected_count` before relying on the result.
+        Reconcile an ambiguous outcome before retrying.
+        """
         data = ndjson.encode() if isinstance(ndjson, str) else ndjson
         return cast(
-            GraphBatchLoadOutput,
+            LoadReportOutput,
             await self._t.request(
                 "POST",
                 "/load/ndjson",
                 content=data,
                 content_type="application/x-ndjson",
-                query={"branch": branch, "from": from_, "mode": mode},
+                query={
+                    "branch": branch,
+                    "from": from_,
+                    "mode": mode,
+                    "on_error": on_error,
+                    "max_rejected": None if max_rejected is None else str(max_rejected),
+                },
                 if_actor=if_actor,
             ),
         )
@@ -334,13 +359,13 @@ class Omnigraph:
         from_: str | None = None,
         mode: LoadMode | None = None,
         if_actor: str | None = None,
-    ) -> IngestOutput:
+    ) -> LoadReportOutput:
         """The compatibility JSON load (`POST /load`); prefer `load_ndjson`."""
         body: dict[str, Any] = {"data": data}
         for key, value in (("branch", branch), ("from", from_), ("mode", mode)):
             if value is not None:
                 body[key] = value
         return cast(
-            IngestOutput,
+            LoadReportOutput,
             await self._t.request("POST", "/load", body=body, if_actor=if_actor),
         )

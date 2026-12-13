@@ -28,6 +28,7 @@ from ._errors import (
 )
 from ._operations import (
     TERMINAL_STATES,
+    CancellationRequest,
     DatasetOutcome,
     Operation,
     OperationResult,
@@ -45,6 +46,7 @@ __all__ = [
     "TERMINAL_STATES",
     "ApiContractError",
     "BadRequestError",
+    "CancellationRequest",
     "ConfigurationError",
     "ConflictError",
     "DatasetOutcome",

@@ -126,11 +126,16 @@ async def test_lost_submission_is_outcome_unknown_and_not_retried() -> None:
 
 
 async def test_get_and_cancel_routes() -> None:
+    request = {"by": "act", "at": "2026-12-01T00:00:00Z"}
     server = Server(
         (200, {"lookup": "unknown", "in_progress": False}),
         (
             202,
-            {"lookup": "found", "in_progress": True, "operation": _record("running")},
+            {
+                "lookup": "found",
+                "in_progress": True,
+                "operation": _record("publishing", cancellation_request=request),
+            },
         ),
     )
     async with _client(server) as og:
@@ -142,6 +147,8 @@ async def test_get_and_cancel_routes() -> None:
     ]
     assert looked["lookup"] == "unknown" and "operation" not in looked
     assert cancelled["in_progress"] is True
+    assert cancelled["operation"] is not None
+    assert cancelled["operation"]["cancellation_request"] == request
 
 
 async def test_a_refused_cancel_is_not_outcome_unknown() -> None:

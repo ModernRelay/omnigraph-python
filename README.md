@@ -1,7 +1,7 @@
 # omnigraph
 
 Async Python client for the [Omnigraph](https://github.com/ModernRelay/omnigraph) HTTP API,
-generated from `omnigraph-server` **0.16.0** (HTTP contract **0.14**). It mirrors the TypeScript SDK
+generated from `omnigraph-server` **0.18.1** (HTTP contract **0.14**). It mirrors the TypeScript SDK
 [`@modernrelay/omnigraph`](https://github.com/ModernRelay/omnigraph-ts): the same routes, the
 same contract checks, and the same error model, with Python names.
 
@@ -33,16 +33,14 @@ never retries.
 
 ## Versions
 
-The package's major.minor is the `omnigraph-server` release it is generated from and tested
-against: `omnigraph` 0.14.x is built from server 0.14. The patch number is the SDK's own, for
-fixes that change nothing on the wire, so `omnigraph` 0.14.1 does not mean server 0.14.1.
-`SERVER_VERSION` names the exact server release.
+The package tracks the server's major and minor versions. The SDK has its own patch number,
+so Python package 0.18.0 targets server 0.18.1. `SERVER_VERSION` names the exact release
+used to generate and test the client. Pin `omnigraph>=0.18,<0.19` to follow SDK fixes for
+server 0.18.
 
-The HTTP contract is a separate, slower-moving number: `HTTP_API_CONTRACT` is read from the
-pinned server's OpenAPI document, and the client refuses a server that speaks another one.
-Server releases that keep the wire contract keep its value, so a newer server on the same
-contract accepts this client; routes and fields added in a later release need that release.
-Pin `omnigraph>=0.14,<0.15` to follow SDK fixes for one server minor.
+`HTTP_API_CONTRACT` comes from the pinned server's OpenAPI document. The client refuses a
+server that speaks another contract. Older servers on the same contract may lack routes or
+fields, including the load report's `status`. Use server 0.18 for the features described here.
 
 ## Write and verify
 
@@ -68,9 +66,10 @@ merged = await og.branches.merge("review", delete_branch=True)
 Merge and mutation receipts are validated; a receipt that does not name the requested
 operation raises `ApiContractError`.
 
-`og.branches.list_detailed()` adds `details` to the listing: for each branch the credential
-may read, its head commit, the branch and commit it started from, and when it was created and
-last moved (server 0.15+).
+`og.branches.list_detailed()` adds `details` for each branch the credential may read.
+`writer_epoch` and `held` describe the server's writer claim. Branches whose creation or
+retirement was interrupted lack `head`, `from_commit_id` and `updated_at`. A pending
+retirement also sets `retirement_pending` to true.
 
 ## Ranked reads, settings, and parameters
 
@@ -98,8 +97,9 @@ integers are sent exactly.
 # NDJSON, not buffered
 async for row in og.export(type_names=["Person"]):
     ...
-# One commit, up to 32 MiB
-await og.load_ndjson(ndjson_text, branch="main", mode="merge")
+# One batch, up to 32 MiB
+report = await og.load_ndjson(ndjson_text, branch="main", mode="merge")
+print(report["status"], report["total_entities"])
 # One bounded feed page
 page = await og.changes.poll(start="beginning", limit=100)
 # A snapshot, then {"baseline": ...}
@@ -109,8 +109,26 @@ await og.blobs.put(b"...", entity="node", type="Doc", id="d1", property="body")
 await og.queries.invoke("people", params={"name": "Ada"})
 ```
 
-Ordinary JSON requests are limited to 1 MiB by the server; bulk loads go through
-`load_ndjson`.
+The server limits ordinary JSON requests to 1 MiB. Both `load` (JSON) and `load_ndjson`
+(raw NDJSON) **write data**. Neither accepts `check=True`. A 0.17.1 server accepts the
+same HTTP contract, ignores that option and writes the batch.
+
+By default a bad record fails the load. With `on_error="skip"`, a raw NDJSON append or
+merge can reject individual bad records and publish the rest in one commit.
+
+```python
+report = await og.load_ndjson(ndjson_text, on_error="skip", max_rejected=5)
+print(report["status"], report["rejected_count"])
+for record in report.get("rejected", []):
+    print(record["line"], record["reason"])
+```
+
+Exceeding `max_rejected` (default 100) or violating a constraint across records fails the
+whole load. If every record is rejected, `status` is `nothing_published` and `commit` is
+`None`. A `published` report names the commit and carries `indexes_not_current` for the
+touched types. If the index check fails, the report carries `index_check_error` instead.
+The load still published. Use `await og.index_status(branch="main")` to inspect every
+declared index on a branch without building any.
 
 ## Recorded operations
 
@@ -136,14 +154,15 @@ elif operation["state"] == "succeeded":
 
 `get` and `wait` answer `lookup: "unknown"` for an id the record does not hold; that does not
 prove the operation never ran. Resubmitting an id returns its record only while the server's
-record still holds it (the 32 newest terminal operations) and the request is the same; an
+record still holds it (up to the 32 newest terminal operations) and the request is the same; an
 evicted id is refused as expired. Every reply must be a receipt for the id, or the call raises
 `ApiContractError`. `wait` polls only the lookup and lets any error end the wait; retrying a
 lookup is always safe, a 500 `outcome_unknown` included (a lookup can settle a publication in
-doubt). `cancel` is best effort: an `accepted` or `running` run may still end `succeeded`
-(with a late-cancellation `reason`, or with none when the cancel lands as the run finishes on
-server 0.16.0), and a `publishing` run is returned unchanged. Only `cancelled` means it
-stopped.
+doubt).
+
+`cancel` is best effort. The first accepted `cancellation_request` records the actor (`by`)
+and timestamp (`at`) through every ending. A run already `publishing` records the request
+and finishes publication. Only the terminal state `cancelled` means the run stopped.
 A succeeded run may still have deferred or failed datasets: read
 `operation["outcome"]["datasets"]`. The record's types (`Operation`, `OperationResult`) are
 written by hand from the server's record, which the OpenAPI document leaves open.
@@ -187,13 +206,14 @@ Every error is an `OmnigraphError` subclass chosen by status and `code` (`Confli
 A code's class refines its status's: `NotAdmittedError` is the `ForbiddenError` for an OIDC
 identity the server does not admit (signing in again will not help; the operator must admit
 it), and `GraphUnavailableError` is the `ServiceUnavailableError` for a graph that is not
-served. `WriterFencedError` is the `ConflictError` for a branch another process claimed
-(`writer_fenced` names the epochs; nothing was written). Error details are properties: `ConflictError.merge_conflicts`, `.key_conflict`,
+served. `WriterFencedError` is the `ConflictError` for a write without a current writer
+claim. Its `writer_fenced` property names the epochs and any relevant cluster admissions.
+Other error details include `ConflictError.merge_conflicts`, `.key_conflict`,
 `.read_set_conflict`, `PreconditionFailedError.precondition_failure`,
 `PayloadTooLargeError.resource_limit`, `GoneError.change_feed_gap`, and so on.
 
 A graph with no applied policy refuses every action, reads included, with `ForbiddenError`
-(server 0.16; `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY=1` restores reads for static tokens).
+unless the operator enables `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY=1` for static-token reads.
 
 The token never appears in a `repr` or an error message.
 
@@ -208,7 +228,7 @@ Bundles are opaque here, as in the TypeScript SDK; for operator work use
 ```sh
 uv sync
 uv run pytest                      # unit tests (mocked transport)
-OMNIGRAPH_TEST_SERVER=1 OMNIGRAPH_BIN_DIR=/path/to/v0.16.0 uv run pytest tests/test_e2e.py
+OMNIGRAPH_TEST_SERVER=1 OMNIGRAPH_BIN_DIR=/path/to/v0.18.1 uv run pytest tests/test_e2e.py
 uv run python scripts/generate.py --check   # generated files match spec/openapi.json
 uv run mypy && uv run ruff check . && uv run ruff format --check .
 ```

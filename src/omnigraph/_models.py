@@ -164,7 +164,6 @@ BranchOutcomeOutput = (
 
 
 BranchStartRefusalReason = Literal[
-    'not_retained',
     'schema_changed',
     'earlier_storage_format',
     'branch_deleted',
@@ -325,6 +324,7 @@ ErrorCode = Literal[
     'recovery_required',
     'external_blob_source',
     'change_feed_gap',
+    'snapshot_released',
     'not_found',
     'method_not_allowed',
     'request_timeout',
@@ -332,6 +332,10 @@ ErrorCode = Literal[
     'branch_start_refusal',
     'unattached_cannot_publish',
     'writer_fenced',
+    'staged_object_expired',
+    'branch_exists',
+    'branch_deleted',
+    'branch_not_ready',
     'payload_too_large',
     'unsupported_media_type',
     'range_not_satisfiable',
@@ -441,6 +445,52 @@ class HealthOutput(TypedDict):
     version: str
 
 
+IndexState = Literal[
+    'current', 'missing', 'lagging', 'incompatible', 'unbuildable', 'unsupported'
+]
+
+
+class IndexStateCountsOutput(TypedDict):
+    """
+    How many declared indexes are in each state, over the ready graphs' `main`
+    (`GET /readyz`): counts only, with no graph, type or property name.
+    """
+
+    current: int
+    incompatible: int
+    lagging: int
+    missing: int
+    unbuildable: int
+    unsupported: int
+
+
+class IndexStatusOutput(TypedDict):
+    """
+    One declared index of one type and what a read finds of it.
+    """
+
+    entities_indexed: NotRequired[int | None]
+    entities_unindexed: NotRequired[int | None]
+    kind: str
+    message: NotRequired[str | None]
+    property: str
+    reason: NotRequired[str | None]
+    remedy: NotRequired[str | None]
+    state: IndexState
+    type_key: str
+
+
+class IndexStatusReportOutput(TypedDict):
+    """
+    The status of every declared index of a branch, from one pinned snapshot
+    (`GET /graphs/{graph_id}/index-status`, `omnigraph index status`).
+    """
+
+    graph_branch: str
+    graph_manifest_version: int
+    indexes: list[IndexStatusOutput]
+
+
 class InvokeStoredQueryRequest(TypedDict):
     """
     Body for `POST /queries/{name}` — invokes the server-side stored query
@@ -474,6 +524,9 @@ LoadEmbeddingGeneration = Literal['unsupported']
 LoadMode = Literal['overwrite', 'append', 'merge']
 
 
+LoadOnError = Literal['fail', 'skip']
+
+
 class LoadSliceExecutedOutput(TypedDict):
     """
     What one slice of a `CsvSource` measured: a byte range of the capture
@@ -487,6 +540,20 @@ class LoadSliceExecutedOutput(TypedDict):
     rows: int
     slice: int
     start_ns: int
+
+
+LoadStatus = Literal['published', 'checked', 'nothing_published']
+
+
+class LoadTimingsOutput(TypedDict):
+    """
+    How long each stage of a load took, in milliseconds.
+    """
+
+    commit_ms: int
+    parse_ms: int
+    total_ms: int
+    validate_ms: int
 
 
 class MergeBaseOutput(TypedDict):
@@ -628,6 +695,7 @@ class ReadinessOutput(TypedDict):
 
     blocked_graph_count: int
     booted_serving_digest: NotRequired[str | None]
+    index_counts: NotRequired[IndexStateCountsOutput | None]
     loading_graph_count: int
     ready: bool
     ready_graph_count: int
@@ -640,6 +708,15 @@ class ReadinessOutput(TypedDict):
 
 class RecoveryRequiredOutput(TypedDict):
     operation_id: str
+
+
+class RejectedRecordOutput(TypedDict):
+    """
+    One record a `skip` load rejected: where it sat in the source and why.
+    """
+
+    line: int
+    reason: str
 
 
 class ResourceLimitOutput(TypedDict):
@@ -729,7 +806,9 @@ class WriterFencedOutput(TypedDict):
     epoch a refused claim read; `current` is the branch's epoch.
     """
 
+    admission: NotRequired[int | None]
     current: int
+    current_admission: NotRequired[int | None]
     held: NotRequired[int | None]
     read: NotRequired[int | None]
 
@@ -767,7 +846,10 @@ One live branch as `GET /branches?detailed=true` reports it. `from` and
     `from_commit_id` say where the branch started, as its `POST /branches`
     receipt did. A branch deleted and created again under the same name is a
     new lifetime: its start and creation time are the later creation's. The
-    optional fields are absent on `main`.
+    optional fields are absent on `main`; `head`, `from_commit_id` and
+    `updated_at` are absent on a branch that is not ready (a create that
+    registered the branch and wrote no tree) and on one whose retirement is
+    pending.
 """
 BranchDetailOutput = TypedDict(
     'BranchDetailOutput',
@@ -775,9 +857,12 @@ BranchDetailOutput = TypedDict(
         'created_at': NotRequired[int | None],
         'from': NotRequired[str | None],
         'from_commit_id': NotRequired[str | None],
-        'head': CommitOutput,
+        'head': NotRequired[CommitOutput | None],
+        'held': bool,
         'name': str,
-        'updated_at': int,
+        'retirement_pending': NotRequired[bool],
+        'updated_at': NotRequired[int | None],
+        'writer_epoch': int,
     },
 )
 
@@ -805,7 +890,6 @@ class BranchStartRefusalOutput(TypedDict):
     branch: NotRequired[str | None]
     graph_commit_id: str
     reason: BranchStartRefusalReason
-    type_name: NotRequired[str | None]
 
 
 class ChangeBaselineRequest(TypedDict):
@@ -879,23 +963,6 @@ class EntityChangeOutput(TypedDict):
     type: ChangeTypeOutput
 
 
-class GraphBatchLoadOutput(TypedDict):
-    """
-    Terminal result for the raw graph-level NDJSON load surface.
-    """
-
-    actor_id: NotRequired[str | None]
-    base_branch: NotRequired[str | None]
-    branch: str
-    branch_created: bool
-    commit: NotRequired[CommitOutput | None]
-    edges: list[GraphBatchDeclarationOutput]
-    embedding_generation: LoadEmbeddingGeneration | None
-    mode: LoadMode
-    nodes: list[GraphBatchDeclarationOutput]
-    total_entities: int
-
-
 class GraphInfo(TypedDict):
     """
     One entry in the response from `GET /graphs`. Cluster operators
@@ -923,24 +990,11 @@ class GraphListOutput(TypedDict):
     graphs: list[GraphInfo]
 
 
-class IngestOutput(TypedDict):
-    actor_id: NotRequired[str | None]
-    base_branch: NotRequired[str | None]
-    branch: str
-    branch_created: bool
-    commit: NotRequired[CommitOutput | None]
-    edges: list[GraphBatchDeclarationOutput]
-    embedding_generation: LoadEmbeddingGeneration | None
-    mode: LoadMode
-    nodes: list[GraphBatchDeclarationOutput]
-    total_entities: int
-    uri: str
-
-
 IngestRequest = TypedDict(
     'IngestRequest',
     {
         'branch': NotRequired[str | None],
+        'check': NotRequired[bool | None],
         'data': str,
         'from': NotRequired[str | None],
         'mode': NotRequired[LoadMode | None],
@@ -961,6 +1015,33 @@ class LoadOperatorExecutedOutput(TypedDict):
     rows: int
     slices: NotRequired[list[LoadSliceExecutedOutput]]
     wall_ns: int
+
+
+class LoadReportOutput(TypedDict):
+    """
+    The one report every load door answers (the CLI's `--json`, `POST /load`,
+    `POST /load/ndjson` and the MCP `load` tool), built from the engine's
+    outcome by [`load_report`]: the counts per type, the commit, the index
+    states, the records a `skip` load rejected and the stage timings.
+    """
+
+    actor_id: NotRequired[str | None]
+    base_branch: NotRequired[str | None]
+    branch: str
+    branch_created: bool
+    commit: NotRequired[CommitOutput | None]
+    edges: list[GraphBatchDeclarationOutput]
+    embedding_generation: LoadEmbeddingGeneration | None
+    index_check_error: NotRequired[str | None]
+    indexes_not_current: NotRequired[list[IndexStatusOutput]]
+    mode: LoadMode
+    nodes: list[GraphBatchDeclarationOutput]
+    rejected: NotRequired[list[RejectedRecordOutput]]
+    rejected_count: NotRequired[int]
+    status: LoadStatus
+    timings: NotRequired[LoadTimingsOutput]
+    total_entities: int
+    uri: NotRequired[str | None]
 
 
 class ParamDescriptor(TypedDict):
@@ -1173,6 +1254,8 @@ class ChangeOutput(TypedDict):
     branch: str
     commit: CommitOutput | None
     executed: NotRequired[LoadExecutedOutput | None]
+    index_check_error: NotRequired[str | None]
+    indexes_not_current: NotRequired[list[IndexStatusOutput]]
     outcome: NotRequired[BranchOutcomeOutput | None]
     query_name: str
 
