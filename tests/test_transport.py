@@ -131,6 +131,11 @@ async def test_graph_scoped_call_without_graph_id_is_refused_before_sending() ->
     [
         (404, "not_found", NotFoundError),
         (409, "conflict", ConflictError),
+        (409, "branch_exists", ConflictError),
+        (409, "branch_deleted", ConflictError),
+        (409, "branch_not_ready", ConflictError),
+        (409, "staged_object_expired", ConflictError),
+        (410, "snapshot_released", omnigraph.GoneError),
         (412, "precondition_failed", PreconditionFailedError),
         (413, "payload_too_large", PayloadTooLargeError),
         (503, "graph_unavailable", GraphUnavailableError),
@@ -299,12 +304,15 @@ def _commit(cid: str, branch: str | None = None) -> dict[str, Any]:
 
 async def test_branch_list_detailed_asks_for_details() -> None:
     body = {
-        "branches": ["feature", "main", "secret"],
+        "branches": ["feature", "main", "retiring", "secret"],
         "details": [
             {"name": "feature", "head": _commit("c2", "feature"), "from": "main",
              "from_commit_id": "c1", "created_at": 1714000000000000,
-             "updated_at": 1714000001000000},
-            {"name": "main", "head": _commit("c1"), "updated_at": 1714000000000000},
+             "updated_at": 1714000001000000, "held": True, "writer_epoch": 2},
+            {"name": "main", "head": _commit("c1"), "updated_at": 1714000000000000,
+             "held": True, "writer_epoch": 3},
+            {"name": "retiring", "retirement_pending": True,
+             "held": False, "writer_epoch": 1},
         ],
     }  # fmt: skip
     rec = Recorder(lambda r: _json(200, body))
@@ -312,9 +320,12 @@ async def test_branch_list_detailed_asks_for_details() -> None:
         out = await og.branches.list_detailed()
     (req,) = rec.data_requests
     assert req.method == "GET" and req.url.params["detailed"] == "true"
-    assert out["branches"] == ["feature", "main", "secret"]
-    assert [d["name"] for d in out["details"]] == ["feature", "main"]
+    assert out["branches"] == ["feature", "main", "retiring", "secret"]
+    assert [d["name"] for d in out["details"]] == ["feature", "main", "retiring"]
     assert out["details"][0]["from"] == "main"
+    retiring = out["details"][2]
+    assert retiring["retirement_pending"] and "head" not in retiring
+    assert "updated_at" not in retiring and "from_commit_id" not in retiring
 
 
 async def test_branch_list_detailed_without_details_is_a_contract_error() -> None:
@@ -440,7 +451,7 @@ async def test_a_write_without_a_valid_body_stays_uncertain() -> None:
 
 
 async def test_writer_fenced_names_the_epochs() -> None:
-    fenced = {"current": 7, "held": 6}
+    fenced = {"current": 7, "held": 6, "admission": 3, "current_admission": 4}
     rec = Recorder(lambda r: _error(409, "writer_fenced", "none", writer_fenced=fenced))
     async with _client(rec) as og:
         with pytest.raises(omnigraph.WriterFencedError) as info:
@@ -450,6 +461,40 @@ async def test_writer_fenced_names_the_epochs() -> None:
     assert err.writer_fenced == fenced
     assert err.outcome_unknown is False
     assert len(rec.data_requests) == 1
+
+
+async def test_index_status_forwards_branch_and_actor() -> None:
+    report = {"graph_branch": "test/one", "graph_manifest_version": 3, "indexes": []}
+    rec = Recorder(lambda r: _json(200, report))
+    async with _client(rec) as og:
+        assert await og.index_status(branch="test/one", if_actor="me") == report
+    (req,) = rec.data_requests
+    assert req.method == "GET" and req.url.path == "/prefix/graphs/g/index-status"
+    assert dict(req.url.params) == {"branch": "test/one"}
+    assert req.headers["Omnigraph-If-Actor"] == "me"
+
+
+async def test_load_options_and_raw_body() -> None:
+    rec = Recorder(lambda r: _json(400, {"error": "bad line"}))
+    async with _client(rec) as og:
+        with pytest.raises(omnigraph.BadRequestError):
+            await og.load_ndjson(b"bad line", on_error="skip", max_rejected=0)
+    (req,) = rec.data_requests
+    assert req.content == b"bad line"
+    assert req.headers["Content-Type"] == "application/x-ndjson"
+    assert dict(req.url.params) == {"on_error": "skip", "max_rejected": "0"}
+
+
+async def test_load_check_is_refused_before_dispatch() -> None:
+    # A server through 0.17.1 can accept contract 0.14 and ignore check,
+    # publishing a real write. Neither client method may send that request.
+    rec = Recorder(lambda r: _json(200, {}))
+    async with _client(rec) as og:
+        options: dict[str, Any] = {"check": True}
+        for load in (og.load, og.load_ndjson):
+            with pytest.raises(TypeError, match="check"):
+                await load("data", **options)
+    assert rec.requests == []
 
 
 def _lost(request: httpx.Request) -> httpx.Response:

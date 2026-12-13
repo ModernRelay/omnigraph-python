@@ -265,12 +265,29 @@ async def test_unpublished_commit_drop(og: Omnigraph) -> None:
 
 
 async def test_entity_cap(og: Omnigraph) -> None:
-    stmts = " ".join(f'insert Company {{ name: "cap{i}" }}' for i in range(8193))
+    before = (await og.query(COUNT))["graph_commit_id"]
     with pytest.raises(PayloadTooLargeError) as info:
-        await og.mutate(f"query big() {{ {stmts} }}")
+        await og.mutate(
+            'query q() { insert Company { name: "too big" } }',
+            settings={"write_max_bytes": 1},
+        )
+    limit = info.value.resource_limit
+    assert limit is not None and limit["limit"] == 1
+    assert info.value.outcome_unknown is False
+    assert (await og.query(COUNT))["graph_commit_id"] == before
+
+    # Exercise the keyed write cap in one batch. Compiling 8,193 separate
+    # insert statements can exceed the HTTP timeout before checking the cap.
+    records = "\n".join(
+        json.dumps({"type": "Company", "data": {"name": f"cap{i}"}})
+        for i in range(8193)
+    )
+    with pytest.raises(PayloadTooLargeError) as info:
+        await og.load_ndjson(records, mode="append")
     limit = info.value.resource_limit
     assert limit is not None and limit["limit"] == 8192
     assert info.value.outcome_unknown is False
+    assert (await og.query(COUNT))["graph_commit_id"] == before
 
 
 async def test_unknown_graph_and_bad_token(server: Server, og: Omnigraph) -> None:
@@ -290,13 +307,40 @@ async def test_export_streams_ndjson(og: Omnigraph) -> None:
 
 async def test_load_ndjson_and_diff(og: Omnigraph) -> None:
     await og.branches.create("sdk_load")
+    records = '{"type":"Company","data":{"name":"Loaded"}}\nbad line\n'
+    with pytest.raises(BadRequestError):
+        await og.load_ndjson(
+            records, branch="sdk_load", on_error="skip", max_rejected=0
+        )
+    assert not (await og.diff("main", "sdk_load"))["changes"]
     out = await og.load_ndjson(
-        '{"type":"Company","data":{"name":"Loaded"}}\n', branch="sdk_load", mode="merge"
+        records, branch="sdk_load", mode="merge", on_error="skip", max_rejected=1
     )
-    assert out
+    assert out["status"] == "published" and out["total_entities"] == 1
+    assert out["rejected_count"] == 1 and out["rejected"][0]["line"] == 2
+    assert out["commit"] is not None
+    assert out["timings"]["total_ms"] >= 0
+    assert any(i["type_key"] == "node:Company" for i in out["indexes_not_current"])
+    status = await og.index_status(branch="sdk_load", if_actor=ACTOR)
+    assert status["graph_branch"] == "sdk_load"
+    assert status["graph_manifest_version"] == out["commit"]["graph_manifest_version"]
+    assert any(i["type_key"] == "node:Company" for i in status["indexes"])
+    rejected = await og.load_ndjson("bad line", branch="sdk_load", on_error="skip")
+    assert rejected["status"] == "nothing_published" and rejected["commit"] is None
+    assert rejected["rejected_count"] == 1
+    after = await og.query(COUNT, branch="sdk_load")
+    assert after["graph_commit_id"] == out["commit"]["graph_commit_id"]
     diff = await og.diff("main", "sdk_load")
     assert diff["changes"], diff
     await og.branches.delete("sdk_load")
+
+
+async def test_load_json_reports_publication(og: Omnigraph) -> None:
+    out = await og.load('{"type":"Company","data":{"name":"JSON"}}\n')
+    assert out["status"] == "published" and out["commit"] is not None
+    assert out["total_entities"] == 1 and out["rejected_count"] == 0
+    after = await og.query(COUNT)
+    assert after["graph_commit_id"] == out["commit"]["graph_commit_id"]
 
 
 async def test_stored_query_catalog_and_unknown_name(og: Omnigraph) -> None:
@@ -341,8 +385,10 @@ async def test_branch_list_detailed(og: Omnigraph) -> None:
     ]
     branch = details["sdk_detail"]
     assert branch.get("from") == "main" and branch.get("from_commit_id")
-    assert branch["head"]["graph_commit_id"] != branch.get("from_commit_id")
-    assert branch["updated_at"] >= (branch.get("created_at") or 0)
+    head, updated_at = branch.get("head"), branch.get("updated_at")
+    assert head is not None and head["graph_commit_id"] != branch.get("from_commit_id")
+    assert updated_at is not None and updated_at >= (branch.get("created_at") or 0)
+    assert branch["writer_epoch"] >= 0 and isinstance(branch["held"], bool)
     assert "from" not in details["main"] or details["main"].get("from") is None
     await og.branches.delete("sdk_detail")
 
@@ -431,6 +477,7 @@ async def test_recorded_optimize_submit_wait_lookup_cancel(og: Omnigraph) -> Non
     cancelled = await og.operations.cancel(op_id)
     cancelled_op = cancelled.get("operation")
     assert cancelled_op is not None and cancelled_op["state"] == "succeeded"
+    assert "cancellation_request" not in cancelled_op
 
     # The same id with another request is refused, not run.
     with pytest.raises(ConflictError) as info:
@@ -456,34 +503,33 @@ async def test_cancelling_an_active_run(og: Omnigraph) -> None:
     for _ in range(50):
         op_id = new_operation_id()
         submit = asyncio.create_task(og.operations.optimize(op_id))
-        while True:
-            reply = await og.operations.cancel(op_id)
-            if reply["lookup"] == "found":
-                break
-        await submit
+        async with asyncio.timeout(30):
+            while True:
+                reply = await og.operations.cancel(op_id)
+                if reply["lookup"] == "found":
+                    break
+                if submit.done():
+                    await submit
+            await submit
         cancel = reply.get("operation")
         assert cancel is not None
         if is_terminal(cancel["state"]):
             continue
+        request = cancel["cancellation_request"]
+        assert request["by"] == ACTOR and request["at"]
         async with asyncio.timeout(120):
             done = await og.operations.wait(op_id, interval=0.02)
         op = done.get("operation")
         assert op is not None
+        assert op["cancellation_request"] == request
         if cancel["state"] == "publishing":
-            # No cancellation is requested once publishing; it finishes.
+            # The request is recorded but cannot interrupt publication.
             assert op["state"] == "succeeded"
         elif op["state"] == "cancelled":
             assert "published_commit" not in op
             assert "cancelled by" in op.get("reason", "")
         else:
-            # omnigraph 0.16.0 settles a run's cancellation when it builds the
-            # run's report, but keeps the record running until it writes the
-            # terminal record; a cancel in that window is answered 202 and
-            # the run ends succeeded with no reason. A reason, when present,
-            # says the cancellation arrived late.
-            assert op["state"] == "succeeded"
-            reason = op.get("reason")
-            assert reason is None or "a cancellation arrived after" in reason
+            assert op["state"] == "succeeded" and "reason" not in op
         return
     pytest.fail("no cancel met an active run in 50 attempts")
 

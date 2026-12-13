@@ -5,7 +5,7 @@ graph's `main` as a recorded operation, tracked by an id the caller chose.
 Every route needs the `maintain` action on `main`.
 
 The spec leaves the operation record an open object; the `TypedDict`s here
-describe the record as server 0.16 writes it, with its wire names. A later
+describe the record as server 0.18 writes it, with its wire names. A later
 server may add fields.
 """
 
@@ -114,6 +114,13 @@ class OperationTimings(TypedDict, total=False):
     compute_ms: int
 
 
+class CancellationRequest(TypedDict):
+    """The first accepted caller request to cancel, with a UTC timestamp."""
+
+    by: str
+    at: str
+
+
 class Operation(TypedDict):
     """A recorded operation, with the server's field names."""
 
@@ -134,6 +141,7 @@ class Operation(TypedDict):
     outcome: OptimizeOutcome
     timings: OperationTimings
     reason: NotRequired[str]
+    cancellation_request: NotRequired[CancellationRequest]
 
 
 class OperationResult(TypedDict):
@@ -187,7 +195,7 @@ class Operations:
         `edge:Knows`), in order; `max_gate_hold_ms` bounds how long writers to
         `main` wait, within the server's ceiling. The answer is the record:
         accepted or running (HTTP 202), or terminal (200). While the server's
-        record still holds the id (it keeps the 32 newest terminal
+        record still holds the id (it keeps up to the 32 newest terminal
         operations), the same id with the same request (same graph lifetime,
         branch, request and principal: the request digest) returns that record
         without running again; an evicted id is refused as expired, and the
@@ -223,12 +231,11 @@ class Operations:
     ) -> OperationResult:
         """Ask an operation to stop at its next safe boundary; best effort.
 
-        A terminal, unknown or `publishing` operation is returned unchanged and
-        no cancellation is requested for it. An `accepted` or `running` one is
-        asked to stop: it ends `cancelled`, or `succeeded`, usually with a
-        `reason` saying the cancellation arrived late. omnigraph-server 0.16.0
-        gives no reason when the cancel lands as the run finishes, so read
-        the terminal record (`wait`) to know whether it was cancelled."""
+        A terminal or unknown operation is returned unchanged. The server
+        keeps the first accepted `cancellation_request` on an active record,
+        even during `publishing`, when the run can no longer be stopped.
+        Read the terminal state with `wait` to see whether it was cancelled.
+        """
         return await self._receipt(
             "POST", f"/operations/{quote(operation_id, safe='')}/cancel",
             operation_id, True, None, if_actor,

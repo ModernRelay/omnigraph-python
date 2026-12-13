@@ -3,6 +3,24 @@
 The package's major.minor follows the `omnigraph-server` release it is generated from; the
 patch number is the SDK's own. Every release so far speaks HTTP contract 0.14.
 
+## 0.18.0
+
+Generated from and tested against `omnigraph-server` 0.18.1, including the changes since 0.16.
+
+- `og.index_status(branch=...)` returns each declared index's state at one snapshot.
+  Readiness can include aggregate `index_counts`.
+- `load` and `load_ndjson` now return `LoadReportOutput`. On server 0.18 the report includes
+  the publication status, rejected record count, stage timings and any index issues.
+  `load_ndjson` accepts `on_error` and `max_rejected`. Neither method accepts `check`
+  because older servers can silently publish a check request.
+- Detailed branch listings include `writer_epoch` and `held`. Check for a missing `head`,
+  `from_commit_id` or `updated_at` when creation or retirement was interrupted.
+- An active operation retains the first accepted `cancellation_request` through completion,
+  including a cancellation received during publication. Read the terminal state for the result.
+- `snapshot_released` raises `GoneError`. Use a retained snapshot. `branch_exists`,
+  `branch_deleted`, `branch_not_ready` and `staged_object_expired` raise `ConflictError`.
+  `WriterFencedError.writer_fenced` can include cluster admission numbers.
+
 ## 0.16.0
 
 Generated from and tested against `omnigraph-server` 0.16.0, which still speaks HTTP contract

@@ -159,8 +159,9 @@ class ConflictError(OmnigraphError):
 
 class WriterFencedError(ConflictError):
     """The branch's writer epoch refused this publish or claim
-    (`writer_fenced`): another process claimed the branch. Nothing was
-    written. `writer_fenced` names the epochs."""
+    (`writer_fenced`). The server lacks a claim or another process claimed
+    the branch. Nothing was written. `writer_fenced` names the epochs and
+    any relevant cluster admissions."""
 
     @property
     def writer_fenced(self) -> WriterFencedOutput | None:
@@ -168,7 +169,7 @@ class WriterFencedError(ConflictError):
 
 
 class GoneError(OmnigraphError):
-    """Retained change history is unavailable; recover through a baseline."""
+    """A snapshot was released, or a change feed needs a new baseline."""
 
     @property
     def change_feed_gap(self) -> ChangeFeedGapOutput | None:
@@ -269,10 +270,15 @@ _BY_CODE: dict[str, type[OmnigraphError]] = {
     "recovery_required": ServiceUnavailableError,
     "external_blob_source": FailedDependencyError,
     "change_feed_gap": GoneError,
+    "snapshot_released": GoneError,
     "request_timeout": RequestTimeoutError,
     "branch_start_refusal": ConflictError,
     "unattached_cannot_publish": ConflictError,
     "writer_fenced": WriterFencedError,
+    "staged_object_expired": ConflictError,
+    "branch_exists": ConflictError,
+    "branch_deleted": ConflictError,
+    "branch_not_ready": ConflictError,
     "payload_too_large": PayloadTooLargeError,
     "unsupported_media_type": UnsupportedMediaTypeError,
     "range_not_satisfiable": RangeNotSatisfiableError,

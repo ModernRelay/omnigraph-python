@@ -1,6 +1,6 @@
 """HTTP transport: contract header, discovery, graph scoping, error mapping.
 
-Mirrors `transport.ts` in `@modernrelay/omnigraph` 0.14. No request is ever
+Mirrors `transport.ts` in `@modernrelay/omnigraph`. No request is ever
 retried and no redirect is followed.
 """
 

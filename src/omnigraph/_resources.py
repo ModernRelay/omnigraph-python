@@ -55,9 +55,9 @@ class Branches:
 
     async def list_detailed(self, *, if_actor: str | None = None) -> BranchListOutput:
         """Every branch name, and `details` for each branch this credential may
-        read: its head commit, where it started, and when it was created and
-        last moved (server 0.15+). `details` follows the order of `branches`; a
-        branch the caller may not read appears in `branches` alone.
+        read, in the order of `branches`. A branch whose creation or retirement
+        was interrupted has no `head`, `from_commit_id` or `updated_at`.
+        `writer_epoch` and `held` describe the answering server's writer claim.
 
         A reply without `details` raises `ApiContractError`.
         """
