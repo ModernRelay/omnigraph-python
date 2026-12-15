@@ -521,7 +521,7 @@ class KeyConflictOutput(TypedDict):
 LoadEmbeddingGeneration = Literal['unsupported']
 
 
-LoadMode = Literal['overwrite', 'append', 'merge']
+LoadMode = Literal['overwrite', 'append', 'replace', 'upsert']
 
 
 LoadOnError = Literal['fail', 'skip']
@@ -997,7 +997,7 @@ IngestRequest = TypedDict(
         'check': NotRequired[bool | None],
         'data': str,
         'from': NotRequired[str | None],
-        'mode': NotRequired[LoadMode | None],
+        'mode': LoadMode,
     },
 )
 
@@ -1019,8 +1019,8 @@ class LoadOperatorExecutedOutput(TypedDict):
 
 class LoadReportOutput(TypedDict):
     """
-    The one report every load door answers (the CLI's `--json`, `POST /load`,
-    `POST /load/ndjson` and the MCP `load` tool), built from the engine's
+    The shared report for the CLI, HTTP load and check routes, and MCP
+    `load` tool, built from the engine's
     outcome by [`load_report`]: the counts per type, the commit, the index
     states, the records a `skip` load rejected and the stage timings.
     """
@@ -1217,8 +1217,8 @@ class LoadExecutedOutput(TypedDict):
     """
     What a `load csv` statement's plan measured as it ran, beside the
     statement's [`ChangeOutput`]: the source partitions and bytes it read, the
-    count its sink staged, and what each operator did. Absent for an append
-    or merge load, which the keyed adapters run, and for every other change.
+    count its sink staged, and what each operator did. Only an overwrite
+    load reports this plan. The keyed adapters run append, replace and upsert.
     """
 
     operators: list[LoadOperatorExecutedOutput]

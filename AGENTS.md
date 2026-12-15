@@ -5,15 +5,17 @@ Python SDK for the Omnigraph HTTP API. Reference implementation: `ModernRelay/om
 discovery, no retries, no redirects, receipt validation, error classes); use Python idioms
 for names and shapes.
 
-- The server version lives in `pyproject.toml` `[tool.omnigraph] server-version`. Bumping it:
-  `scripts/sync_spec.py`, then `scripts/generate.py`, then run the e2e suite against that
-  release's binaries.
+- Set `[tool.omnigraph] server-version` in `pyproject.toml`. Before a server release,
+  `server-ref` may pin a full lowercase commit SHA for spec sync and e2e builds.
+  Remove it when the release exists. After either change run `scripts/sync_spec.py`,
+  `scripts/generate.py`, then e2e against that pin. PyPI publishing requires a tag pin.
 - Versioning: the package's major.minor equals the pinned server release's
   (`generate.py --check` enforces it); bump the patch for an SDK-only fix, the minor only with
   `server-version`. The `Omnigraph-Http-Api` contract is read from the spec, never derived
-  from the version: servers 0.14 to 0.18 all speak contract 0.14.
-- Keep `check` off both load methods until the wire protocol makes it safe. Server 0.17.1
-  ignores that option and writes the batch even though it accepts the same contract.
+  from the version. The contract changed from 0.14 to 0.15 in server 0.18.2.
+- Require an explicit `mode` for loads and checks. Keep `check` off the method signatures.
+  `check_load` and `check_load_ndjson` use dedicated routes and verify a `checked`
+  receipt. Never fall back to a write.
 - `src/omnigraph/_models.py` and `_version.py` are generated; never edit them by hand.
   `scripts/generate.py --check` must pass.
 - Public results are the generated `TypedDict`s; do not rename wire fields. Where the spec

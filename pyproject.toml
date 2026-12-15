@@ -1,6 +1,6 @@
 [project]
 name = "omnigraph"
-version = "0.18.0"
+version = "0.18.1"
 description = "Python client for the Omnigraph HTTP API"
 readme = "README.md"
 license = "MIT"
@@ -19,9 +19,10 @@ Homepage = "https://github.com/ModernRelay/omnigraph-python"
 Issues = "https://github.com/ModernRelay/omnigraph/issues"
 
 [tool.omnigraph]
-# The server release this SDK is generated from and tested against. The SDK
-# minor tracks the server minor; `spec/openapi.json` is that release's file.
-server-version = "0.18.1"
+# The SDK minor tracks the server minor. Remove server-ref once the release
+# exists, then sync the spec and qualify against the release binaries.
+server-version = "0.18.2"
+server-ref = "2a0c8ee51a70cf3fcbfe6fc5349102d5765262a8"
 
 [dependency-groups]
 dev = [

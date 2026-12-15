@@ -2,7 +2,24 @@
 
 from __future__ import annotations
 
-from ._models import BranchMergeOutput, ChangeOutput, CommitOutput
+from ._models import (
+    BranchMergeOutput,
+    ChangeOutput,
+    CommitOutput,
+    LoadMode,
+    LoadReportOutput,
+)
+
+
+def valid_load_check(report: LoadReportOutput, mode: LoadMode) -> bool:
+    return (
+        isinstance(report, dict)
+        and report.get("status") == "checked"
+        and report.get("mode") == mode
+        and report.get("branch_created") is False
+        and "commit" in report
+        and report["commit"] is None
+    )
 
 
 def _merge_receipt(

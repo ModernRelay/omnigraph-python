@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import types
 from collections.abc import AsyncIterator, Sequence
-from typing import Any, Self, cast
+from typing import Any, Self, cast, get_args
 
 import httpx
 
+from ._errors import ConfigurationError
 from ._models import (
     AccessOutput,
     ChangeOutput,
@@ -23,7 +24,7 @@ from ._models import (
     SnapshotOutput,
 )
 from ._operations import Operations
-from ._receipts import valid_mutation_receipt
+from ._receipts import valid_load_check, valid_mutation_receipt
 from ._resources import (
     Blobs,
     Branches,
@@ -67,7 +68,7 @@ class Omnigraph:
     ```
 
     `base_url` is the server root, including any proxy prefix. The client sends
-    `Omnigraph-Http-Api: 0.14` on every request, checks it on every response,
+    `Omnigraph-Http-Api: 0.15` on every request, checks it on every response,
     probes `HEAD /healthz` before data requests, follows no redirects, and never
     retries.
     """
@@ -313,31 +314,94 @@ class Omnigraph:
             async for record in _ndjson(response):
                 yield record
 
+    def _load_mode(self, mode: LoadMode, path: str) -> LoadMode:
+        # Type hints do not protect dynamically populated keyword arguments.
+        if not isinstance(mode, str) or mode not in get_args(LoadMode):
+            raise ConfigurationError(
+                "An explicit load mode is required. Use append for new IDs, "
+                "overwrite for entire types, replace for whole rows or upsert "
+                "to preserve omitted properties on keyed rows. The merge mode "
+                "has been removed.",
+                method="POST",
+                url=self._t.url(path),
+            )
+        return mode
+
+    def _checked_load(
+        self, path: str, mode: LoadMode, report: LoadReportOutput
+    ) -> LoadReportOutput:
+        if not valid_load_check(report, mode):
+            raise self._t.invalid_response("POST", path, "invalid load check receipt")
+        return report
+
     async def load_ndjson(
         self,
         ndjson: str | bytes,
         *,
+        mode: LoadMode,
         branch: str | None = None,
         from_: str | None = None,
-        mode: LoadMode | None = None,
         on_error: LoadOnError | None = None,
         max_rejected: int | None = None,
         if_actor: str | None = None,
     ) -> LoadReportOutput:
         """Load a bounded NDJSON batch. Without `from_` the branch must exist.
 
-        Server 0.18+ accepts `on_error="skip"` in append and merge modes.
+        Choose `append`, `overwrite`, `replace` or `upsert`. On a matching key,
+        `upsert` preserves omitted fields and `replace` clears omitted nullable
+        fields. Only `overwrite` refuses `on_error="skip"`.
         A record fault then rejects just that line, up to `max_rejected`
         (default 100). A set-level fault still refuses the entire load.
         Check `status` and `rejected_count` before relying on the result.
         Reconcile an ambiguous outcome before retrying.
         """
+        return await self._load_ndjson(
+            "/load/ndjson",
+            ndjson,
+            mode,
+            branch,
+            from_,
+            on_error,
+            max_rejected,
+            if_actor,
+        )
+
+    async def check_load_ndjson(
+        self,
+        ndjson: str | bytes,
+        *,
+        mode: LoadMode,
+        branch: str | None = None,
+        from_: str | None = None,
+        on_error: LoadOnError | None = None,
+        max_rejected: int | None = None,
+        if_actor: str | None = None,
+    ) -> LoadReportOutput:
+        """Validate a raw batch and its skip limits without creating a branch or commit."""
+        path = "/load/ndjson/check"
+        report = await self._load_ndjson(
+            path, ndjson, mode, branch, from_, on_error, max_rejected, if_actor
+        )
+        return self._checked_load(path, mode, report)
+
+    async def _load_ndjson(
+        self,
+        path: str,
+        ndjson: str | bytes,
+        mode: LoadMode,
+        branch: str | None,
+        from_: str | None,
+        on_error: LoadOnError | None,
+        max_rejected: int | None,
+        if_actor: str | None,
+    ) -> LoadReportOutput:
+        mode = self._load_mode(mode, path)
         data = ndjson.encode() if isinstance(ndjson, str) else ndjson
         return cast(
             LoadReportOutput,
             await self._t.request(
                 "POST",
-                "/load/ndjson",
+                path,
                 content=data,
                 content_type="application/x-ndjson",
                 query={
@@ -355,17 +419,43 @@ class Omnigraph:
         self,
         data: str,
         *,
+        mode: LoadMode,
         branch: str | None = None,
         from_: str | None = None,
-        mode: LoadMode | None = None,
         if_actor: str | None = None,
     ) -> LoadReportOutput:
-        """The compatibility JSON load (`POST /load`); prefer `load_ndjson`."""
-        body: dict[str, Any] = {"data": data}
-        for key, value in (("branch", branch), ("from", from_), ("mode", mode)):
-            if value is not None:
-                body[key] = value
+        """Load through `POST /load` with the same modes as `load_ndjson`."""
+        return await self._load_json("/load", data, mode, branch, from_, if_actor)
+
+    async def check_load(
+        self,
+        data: str,
+        *,
+        mode: LoadMode,
+        branch: str | None = None,
+        from_: str | None = None,
+        if_actor: str | None = None,
+    ) -> LoadReportOutput:
+        """Validate a JSON load without creating a branch or commit."""
+        path = "/load/check"
+        report = await self._load_json(path, data, mode, branch, from_, if_actor)
+        return self._checked_load(path, mode, report)
+
+    async def _load_json(
+        self,
+        path: str,
+        data: str,
+        mode: LoadMode,
+        branch: str | None,
+        from_: str | None,
+        if_actor: str | None,
+    ) -> LoadReportOutput:
+        body: dict[str, Any] = {"data": data, "mode": self._load_mode(mode, path)}
+        if branch is not None:
+            body["branch"] = branch
+        if from_ is not None:
+            body["from"] = from_
         return cast(
             LoadReportOutput,
-            await self._t.request("POST", "/load", body=body, if_actor=if_actor),
+            await self._t.request("POST", path, body=body, if_actor=if_actor),
         )

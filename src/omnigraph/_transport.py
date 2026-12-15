@@ -30,7 +30,14 @@ _PUBLIC_PATHS = frozenset(
 _OAUTH_PREFIX = "/.well-known/oauth-protected-resource"
 #: POST routes that only read.
 _READ_ONLY_POSTS = frozenset(
-    {"/query", "/export", "/changes/baseline", "/cluster/plan"}
+    {
+        "/query",
+        "/export",
+        "/changes/baseline",
+        "/cluster/plan",
+        "/load/check",
+        "/load/ndjson/check",
+    }
 )
 _DISCOVERY_TIMEOUT = 5.0
 
@@ -299,13 +306,16 @@ class Transport:
         """A reply that contradicts its request. It is judged by the route, not
         by what was asked: a dry-run merge whose reply says it ran no dry run
         may have merged."""
+        writes = may_write(method, path)
         return ApiContractError(
-            f"{message}; effects are unknown; reconcile before retrying",
+            f"{message}; effects are unknown; reconcile before retrying"
+            if writes
+            else message,
             status=status,
             method=method,
             url=self.url(path),
             request_dispatched=True,
-            outcome_unknown=may_write(method, path),
+            outcome_unknown=writes,
         )
 
     async def _discover(self) -> None:

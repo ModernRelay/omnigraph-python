@@ -1,7 +1,7 @@
 # omnigraph
 
 Async Python client for the [Omnigraph](https://github.com/ModernRelay/omnigraph) HTTP API,
-generated from `omnigraph-server` **0.18.1** (HTTP contract **0.14**). It mirrors the TypeScript SDK
+generated from `omnigraph-server` **0.18.2** (HTTP contract **0.15**). It mirrors the TypeScript SDK
 [`@modernrelay/omnigraph`](https://github.com/ModernRelay/omnigraph-ts): the same routes, the
 same contract checks, and the same error model, with Python names.
 
@@ -11,12 +11,14 @@ pip install omnigraph
 
 ## Connect and query
 
+The examples use `node Person { name: String @key city: String? }`.
+
 ```python
 from omnigraph import Omnigraph
 
 async with Omnigraph("http://127.0.0.1:8080", graph_id="knowledge", token=TOKEN) as og:
     result = await og.query(
-        "query find($name: String) { match { $p: Person { name: $name } } return { $p.name, $p.age } }",
+        "query find($name: String) { match { $p: Person { name: $name } } return { $p.name, $p.city } }",
         params={"name": "Alice"},
     )
     print(result["rows"], result["graph_commit_id"])
@@ -27,27 +29,30 @@ async with Omnigraph("http://127.0.0.1:8080", graph_id="knowledge", token=TOKEN)
 `TypedDict`s generated from the server's OpenAPI document; field names are the wire names.
 Rows omit null-valued fields.
 
-Every request carries `Omnigraph-Http-Api: 0.14`, every response is checked for it, and a
+Every request carries `Omnigraph-Http-Api: 0.15`, every response is checked for it, and a
 `HEAD /healthz` discovery precedes each data request. The client follows no redirects and
 never retries.
 
 ## Versions
 
-The package tracks the server's major and minor versions. The SDK has its own patch number,
-so Python package 0.18.0 targets server 0.18.1. `SERVER_VERSION` names the exact release
-used to generate and test the client. Pin `omnigraph>=0.18,<0.19` to follow SDK fixes for
-server 0.18.
+Upgrade the client and server together. The package tracks the server's major and minor
+versions and has its own patch number. `SERVER_VERSION` and `HTTP_API_CONTRACT` come from
+the pinned server specification. Discovery refuses a different contract before sending data.
 
-`HTTP_API_CONTRACT` comes from the pinned server's OpenAPI document. The client refuses a
-server that speaks another contract. Older servers on the same contract may lack routes or
-fields, including the load report's `status`. Use server 0.18 for the features described here.
+| Python package | Server | HTTP contract |
+| --- | --- | --- |
+| `omnigraph==0.18.1` | 0.18.2 | 0.15 |
+| `omnigraph==0.18.0` | 0.18.1 | 0.14 |
+
+When upgrading, review every load and keyed mutation. A keyed GQ `insert` now refuses an
+existing key. Use `upsert` to preserve omitted fields or `replace` to write whole rows.
 
 ## Write and verify
 
 ```python
 changed = await og.mutate(
-    "query rename($old: String, $name: String) { update Person set { name: $name } where name = $old }",
-    params={"old": "Alice", "name": "Alicia"},
+    "query move($name: String, $city: String) { update Person set { city: $city } where name = $name }",
+    params={"name": "Alice", "city": "Rome"},
     if_graph_commit=result["graph_commit_id"],
 )
 ```
@@ -98,7 +103,7 @@ integers are sent exactly.
 async for row in og.export(type_names=["Person"]):
     ...
 # One batch, up to 32 MiB
-report = await og.load_ndjson(ndjson_text, branch="main", mode="merge")
+report = await og.load_ndjson(ndjson_text, branch="main", mode="upsert")
 print(report["status"], report["total_entities"])
 # One bounded feed page
 page = await og.changes.poll(start="beginning", limit=100)
@@ -109,15 +114,40 @@ await og.blobs.put(b"...", entity="node", type="Doc", id="d1", property="body")
 await og.queries.invoke("people", params={"name": "Ada"})
 ```
 
-The server limits ordinary JSON requests to 1 MiB. Both `load` (JSON) and `load_ndjson`
-(raw NDJSON) **write data**. Neither accepts `check=True`. A 0.17.1 server accepts the
-same HTTP contract, ignores that option and writes the batch.
-
-By default a bad record fails the load. With `on_error="skip"`, a raw NDJSON append or
-merge can reject individual bad records and publish the rest in one commit.
+Both `load` (JSON, up to 1 MiB) and `load_ndjson` (raw NDJSON) **write data**.
+Use `check_load` or `check_load_ndjson` to validate the same input without publishing
+a commit or creating a branch.
 
 ```python
-report = await og.load_ndjson(ndjson_text, on_error="skip", max_rejected=5)
+preview = await og.check_load_ndjson(ndjson_text, mode="upsert", branch="main")
+print(preview["status"], preview["total_entities"])
+```
+
+Checks use dedicated routes and never fall back to a write. They require write permission.
+A `checked` report confirms validation against the current graph. A later write can still
+fail if the graph changes. All four methods require an explicit `mode` and refuse the
+`check` keyword. The old `merge` spelling is rejected before any network request.
+Use `replace` for its former whole-row behavior.
+
+| Mode | Effect |
+| --- | --- |
+| `append` | Add rows and refuse an existing ID. |
+| `upsert` | Match by `@key`. Preserve omitted fields on existing rows. Supply all required fields when adding a new row. |
+| `replace` | Write complete rows by ID. Omitted nullable fields become null, including Blobs and vectors. |
+| `overwrite` | Replace every type represented in the batch. Rows absent from the batch disappear from those types. |
+
+For `upsert`, an explicit JSON `null` clears a nullable field. An omitted field keeps its
+previous value. The load fails if the same key appears twice or if the server cannot
+preserve an omitted external Blob reference.
+
+By default a bad record fails the load. With `on_error="skip"`, raw NDJSON
+loads in `append`, `replace` or `upsert` mode can reject individual bad records and publish
+the rest in one commit.
+
+```python
+report = await og.load_ndjson(
+    ndjson_text, mode="upsert", on_error="skip", max_rejected=5
+)
 print(report["status"], report["rejected_count"])
 for record in report.get("rejected", []):
     print(record["line"], record["reason"])
@@ -228,11 +258,17 @@ Bundles are opaque here, as in the TypeScript SDK; for operator work use
 ```sh
 uv sync
 uv run pytest                      # unit tests (mocked transport)
-OMNIGRAPH_TEST_SERVER=1 OMNIGRAPH_BIN_DIR=/path/to/v0.18.1 uv run pytest tests/test_e2e.py
+OMNIGRAPH_TEST_SERVER=1 OMNIGRAPH_BIN_DIR=/path/to/binaries uv run pytest tests/test_e2e.py
 uv run python scripts/generate.py --check   # generated files match spec/openapi.json
 uv run mypy && uv run ruff check . && uv run ruff format --check .
 ```
 
-`spec/openapi.json` is the pinned server release's document (`scripts/sync_spec.py` fetches it
-for the version in `[tool.omnigraph]`); `scripts/generate.py` regenerates `_models.py` and
-`_version.py` from it.
+`[tool.omnigraph]` in `pyproject.toml` pins the server. By default spec sync uses
+`v<server-version>` and CI checks the release binaries' checksum. Before a release,
+set `server-ref` to a full lowercase commit SHA. CI verifies that commit and its
+`openapi.json` against the SDK copy, then builds `omnigraph` and `omnigraph-server`
+from it. For local tests, point `OMNIGRAPH_BIN_DIR` at the corresponding binaries.
+
+Remove `server-ref` once the release is available. PyPI publishing is blocked while it
+is set. After any pin change, run `uv run python scripts/sync_spec.py`, then
+`uv run python scripts/generate.py` and rerun the tests against the new pin.
