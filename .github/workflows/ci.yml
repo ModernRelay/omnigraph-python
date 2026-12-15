@@ -27,18 +27,24 @@ jobs:
       - run: uv run pytest
 
   e2e:
-    # Against the checksum-verified server release the SDK is pinned to.
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
       - run: uv sync --locked
-      - name: Install omnigraph-server
+      - name: Resolve the server pin used for spec sync
+        id: pin
+        run: uv run python scripts/sync_spec.py --print-pin >> "$GITHUB_OUTPUT"
+      - name: Install checksum-verified release binaries
+        if: steps.pin.outputs.ref == ''
+        env:
+          VERSION: ${{ steps.pin.outputs.version }}
         run: |
-          version=$(uv run python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['tool']['omnigraph']['server-version'])")
-          base="https://github.com/ModernRelay/omnigraph/releases/download/v${version}"
+          set -euo pipefail
+          base="https://github.com/ModernRelay/omnigraph/releases/download/v${VERSION}"
           mkdir -p "$RUNNER_TEMP/og" && cd "$RUNNER_TEMP/og"
           curl -sSfL -o og.tar.gz "$base/omnigraph-linux-x86_64.tar.gz"
           curl -sSfL -o og.sha256 "$base/omnigraph-linux-x86_64.sha256"
@@ -46,6 +52,39 @@ jobs:
           sha256sum -c og.sha256
           tar xzf og.tar.gz omnigraph omnigraph-server
           echo "OMNIGRAPH_BIN_DIR=$RUNNER_TEMP/og" >> "$GITHUB_ENV"
+      - name: Check out pinned server candidate
+        if: steps.pin.outputs.ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ModernRelay/omnigraph
+          ref: ${{ steps.pin.outputs.ref }}
+          path: .server-source
+          persist-credentials: false
+      - name: Verify server commit and spec and prepare build
+        if: steps.pin.outputs.ref != ''
+        working-directory: .server-source
+        env:
+          SERVER_REF: ${{ steps.pin.outputs.ref }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SERVER_REF"
+          cmp openapi.json ../spec/openapi.json
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
+          rustup toolchain install
+      - name: Cache server source build
+        if: steps.pin.outputs.ref != ''
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: .server-source -> target
+      - name: Build pinned server candidate
+        if: steps.pin.outputs.ref != ''
+        working-directory: .server-source
+        run: |
+          set -euo pipefail
+          cargo build --locked -p omnigraph-cli --bin omnigraph \
+            -p omnigraph-server --bin omnigraph-server
+          echo "OMNIGRAPH_BIN_DIR=$PWD/target/debug" >> "$GITHUB_ENV"
       - run: uv run pytest tests/test_e2e.py
         env:
           OMNIGRAPH_TEST_SERVER: "1"

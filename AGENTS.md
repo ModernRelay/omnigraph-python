@@ -5,9 +5,10 @@ Python SDK for the Omnigraph HTTP API. Reference implementation: `ModernRelay/om
 discovery, no retries, no redirects, receipt validation, error classes); use Python idioms
 for names and shapes.
 
-- The server version lives in `pyproject.toml` `[tool.omnigraph] server-version`. Bumping it:
-  `scripts/sync_spec.py`, then `scripts/generate.py`, then run the e2e suite against that
-  release's binaries.
+- Set `[tool.omnigraph] server-version` in `pyproject.toml`. Before a server release,
+  `server-ref` may pin a full lowercase commit SHA for spec sync and e2e builds.
+  Remove it when the release exists. After either change run `scripts/sync_spec.py`,
+  `scripts/generate.py`, then e2e against that pin. PyPI publishing requires a tag pin.
 - Versioning: the package's major.minor equals the pinned server release's
   (`generate.py --check` enforces it); bump the patch for an SDK-only fix, the minor only with
   `server-version`. The `Omnigraph-Http-Api` contract is read from the spec, never derived

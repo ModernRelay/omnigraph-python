@@ -35,8 +35,20 @@ def _pyproject() -> dict[str, Any]:
     return tomllib.loads((ROOT / "pyproject.toml").read_text())
 
 
-def server_version() -> str:
-    return str(_pyproject()["tool"]["omnigraph"]["server-version"])
+def server_pin() -> tuple[str, str | None]:
+    """Return the target version and the optional pre-release source commit."""
+    config = _pyproject()["tool"]["omnigraph"]
+    version = config.get("server-version")
+    if not isinstance(version, str) or not re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+", version
+    ):
+        sys.exit("server-version must be a version like 0.18.2")
+    if "server-ref" not in config:
+        return version, None
+    ref = config["server-ref"]
+    if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{40}", ref):
+        sys.exit("server-ref must be a full lowercase 40-character commit SHA")
+    return version, ref
 
 
 def check_package_version(release: str) -> None:
@@ -103,7 +115,7 @@ def render_models() -> str:
 def render_version() -> str:
     spec = json.loads(SPEC.read_text())
     spec_version = spec["info"]["version"]
-    pinned = server_version()
+    pinned, _ = server_pin()
     if spec_version != pinned:
         sys.exit(f"spec/openapi.json is {spec_version}, pyproject pins {pinned}")
     major, minor, _ = pinned.split(".")

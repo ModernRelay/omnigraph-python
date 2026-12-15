@@ -258,11 +258,17 @@ Bundles are opaque here, as in the TypeScript SDK; for operator work use
 ```sh
 uv sync
 uv run pytest                      # unit tests (mocked transport)
-OMNIGRAPH_TEST_SERVER=1 OMNIGRAPH_BIN_DIR=/path/to/v0.18.2 uv run pytest tests/test_e2e.py
+OMNIGRAPH_TEST_SERVER=1 OMNIGRAPH_BIN_DIR=/path/to/binaries uv run pytest tests/test_e2e.py
 uv run python scripts/generate.py --check   # generated files match spec/openapi.json
 uv run mypy && uv run ruff check . && uv run ruff format --check .
 ```
 
-`spec/openapi.json` is the pinned server release's document (`scripts/sync_spec.py` fetches it
-for the version in `[tool.omnigraph]`); `scripts/generate.py` regenerates `_models.py` and
-`_version.py` from it.
+`[tool.omnigraph]` in `pyproject.toml` pins the server. By default spec sync uses
+`v<server-version>` and CI checks the release binaries' checksum. Before a release,
+set `server-ref` to a full lowercase commit SHA. CI verifies that commit and its
+`openapi.json` against the SDK copy, then builds `omnigraph` and `omnigraph-server`
+from it. For local tests, point `OMNIGRAPH_BIN_DIR` at the corresponding binaries.
+
+Remove `server-ref` once the release is available. PyPI publishing is blocked while it
+is set. After any pin change, run `uv run python scripts/sync_spec.py`, then
+`uv run python scripts/generate.py` and rerun the tests against the new pin.
