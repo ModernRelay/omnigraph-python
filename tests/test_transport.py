@@ -23,7 +23,7 @@ from omnigraph import (
 )
 
 TOKEN = "secret-token-value"
-CONTRACT = {"Omnigraph-Http-Api": "0.14"}
+CONTRACT = {"Omnigraph-Http-Api": "0.15"}
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -81,12 +81,14 @@ async def test_contract_header_auth_and_graph_prefix() -> None:
     assert head.method == "HEAD" and head.url.path == "/prefix/healthz"
     assert "authorization" not in head.headers
     assert get.url.path == "/prefix/graphs/g/schema"
-    assert get.headers["Omnigraph-Http-Api"] == "0.14"
+    assert get.headers["Omnigraph-Http-Api"] == "0.15"
     assert get.headers["Authorization"] == f"Bearer {TOKEN}"
 
 
 async def test_public_probes_skip_discovery_and_credentials() -> None:
-    rec = Recorder(lambda r: _json(200, {"status": "ok", "version": "0.14.0"}))
+    rec = Recorder(
+        lambda r: _json(200, {"status": "ok", "version": omnigraph.SERVER_VERSION})
+    )
     async with _client(rec) as og:
         await og.health()
     (req,) = rec.requests
@@ -474,24 +476,160 @@ async def test_index_status_forwards_branch_and_actor() -> None:
     assert req.headers["Omnigraph-If-Actor"] == "me"
 
 
+@pytest.mark.parametrize("mode", ["append", "overwrite", "replace", "upsert"])
+async def test_load_mode_is_explicit_on_both_routes(mode: Any) -> None:
+    rec = Recorder(lambda r: _json(200, {"mode": mode}))
+    async with _client(rec) as og:
+        await og.load("data", mode=mode)
+        await og.load_ndjson(b"data", mode=mode)
+    body, raw = rec.data_requests
+    assert body.url.path.endswith("/load")
+    assert json.loads(body.content) == {"mode": mode, "data": "data"}
+    assert raw.url.path.endswith("/load/ndjson")
+    assert dict(raw.url.params) == {"mode": mode}
+    assert raw.content == b"data"
+
+
+async def test_missing_load_mode_never_dispatches() -> None:
+    rec = Recorder(lambda r: _json(200, {}))
+    async with _client(rec) as og:
+        options: dict[str, Any] = {}
+        for load in (og.load, og.load_ndjson, og.check_load, og.check_load_ndjson):
+            with pytest.raises(TypeError, match="mode"):
+                await load("data", **options)
+    assert rec.requests == []
+
+
+@pytest.mark.parametrize("mode", ["merge", "upesrt", "", None, False, ["replace"]])
+async def test_invalid_load_mode_never_dispatches(mode: Any) -> None:
+    rec = Recorder(lambda r: _json(200, {}))
+    async with _client(rec) as og:
+        for load in (og.load, og.load_ndjson, og.check_load, og.check_load_ndjson):
+            with pytest.raises(ConfigurationError, match="replace.*upsert") as error:
+                await load("data", mode=mode)
+            assert not error.value.request_dispatched
+            assert not error.value.outcome_unknown
+    assert rec.requests == []
+
+
+async def test_old_contract_cannot_accept_an_upsert() -> None:
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, headers={"Omnigraph-Http-Api": "0.14"})
+
+    async with _client(handler) as og:
+        for load in (og.load, og.load_ndjson, og.check_load, og.check_load_ndjson):
+            with pytest.raises(ApiContractError) as error:
+                await load("data", mode="upsert")
+            assert not error.value.request_dispatched
+            assert not error.value.outcome_unknown
+    assert [request.method for request in sent] == ["HEAD"] * 4
+
+
+CHECKED = {
+    "status": "checked",
+    "mode": "upsert",
+    "commit": None,
+    "branch_created": False,
+}
+
+
+async def test_load_checks_use_dedicated_paths_and_keep_options() -> None:
+    rec = Recorder(lambda r: _json(200, CHECKED))
+    async with _client(rec) as og:
+        await og.check_load(
+            "text", mode="upsert", branch="review", from_="main", if_actor="a"
+        )
+        await og.check_load_ndjson(
+            b"raw",
+            mode="upsert",
+            branch="review",
+            from_="main",
+            if_actor="a",
+            on_error="skip",
+            max_rejected=3,
+        )
+    body, raw = rec.data_requests
+    assert body.url.path == "/prefix/graphs/g/load/check"
+    assert raw.url.path == "/prefix/graphs/g/load/ndjson/check"
+    for req in (body, raw):
+        assert req.method == "POST"
+        assert req.headers["Omnigraph-If-Actor"] == "a"
+    options = {"mode": "upsert", "branch": "review", "from": "main"}
+    assert json.loads(body.content) == {**options, "data": "text"}
+    assert not body.url.params
+    assert raw.headers["Content-Type"] == "application/x-ndjson"
+    assert raw.content == b"raw"
+    assert dict(raw.url.params) == {**options, "on_error": "skip", "max_rejected": "3"}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {**CHECKED, "status": "published"},
+        {**CHECKED, "mode": "replace"},
+        {**CHECKED, "branch_created": True},
+        {**CHECKED, "commit": {}},
+        {k: v for k, v in CHECKED.items() if k != "commit"},
+        [],
+    ],
+)
+async def test_load_check_refuses_invalid_receipt(reply: Any) -> None:
+    rec = Recorder(lambda r: _json(200, reply))
+    async with _client(rec) as og:
+        for check in (og.check_load, og.check_load_ndjson):
+            with pytest.raises(ApiContractError, match="check receipt") as error:
+                await check("text", mode="upsert")
+            assert not error.value.outcome_unknown
+    assert len(rec.data_requests) == 2
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_load_check_never_falls_back_to_a_write(missing: bool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if missing:
+            return _error(404, "not_found", "none")
+        raise httpx.ReadTimeout("lost answer", request=request)
+
+    rec = Recorder(handler)
+    async with _client(rec) as og:
+        for check in (og.check_load, og.check_load_ndjson):
+            with pytest.raises(
+                omnigraph.NotFoundError if missing else NetworkError
+            ) as error:
+                await check("text", mode="append")
+            assert not error.value.outcome_unknown
+    assert [r.url.path for r in rec.data_requests] == [
+        "/prefix/graphs/g/load/check",
+        "/prefix/graphs/g/load/ndjson/check",
+    ]
+
+
 async def test_load_options_and_raw_body() -> None:
     rec = Recorder(lambda r: _json(400, {"error": "bad line"}))
     async with _client(rec) as og:
         with pytest.raises(omnigraph.BadRequestError):
-            await og.load_ndjson(b"bad line", on_error="skip", max_rejected=0)
+            await og.load_ndjson(
+                b"bad line", mode="replace", on_error="skip", max_rejected=0
+            )
     (req,) = rec.data_requests
     assert req.content == b"bad line"
     assert req.headers["Content-Type"] == "application/x-ndjson"
-    assert dict(req.url.params) == {"on_error": "skip", "max_rejected": "0"}
+    assert dict(req.url.params) == {
+        "mode": "replace",
+        "on_error": "skip",
+        "max_rejected": "0",
+    }
 
 
 async def test_load_check_is_refused_before_dispatch() -> None:
-    # A server through 0.17.1 can accept contract 0.14 and ignore check,
-    # publishing a real write. Neither client method may send that request.
+    # Both methods write. Never silently drop a request for validation only.
     rec = Recorder(lambda r: _json(200, {}))
     async with _client(rec) as og:
-        options: dict[str, Any] = {"check": True}
-        for load in (og.load, og.load_ndjson):
+        options: dict[str, Any] = {"mode": "append", "check": True}
+        for load in (og.load, og.load_ndjson, og.check_load, og.check_load_ndjson):
             with pytest.raises(TypeError, match="check"):
                 await load("data", **options)
     assert rec.requests == []

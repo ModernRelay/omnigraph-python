@@ -1,7 +1,19 @@
 # Changelog
 
-The package's major.minor follows the `omnigraph-server` release it is generated from; the
-patch number is the SDK's own. Every release so far speaks HTTP contract 0.14.
+The package follows the server's major and minor versions and has its own patch number.
+
+## 0.18.1
+
+**Breaking change.** This SDK requires HTTP contract 0.15 from `omnigraph-server` 0.18.2.
+Pin `omnigraph==0.18.0` while running server 0.18.1.
+
+- Both `load` and `load_ndjson` require an explicit `mode`. Missing or unsupported modes
+  fail before discovery. Use `replace` for the former `merge` behavior, `upsert` to preserve
+  omitted fields on keyed rows, `append` for new rows or `overwrite` to rebuild entire types.
+- `check_load` and `check_load_ndjson` validate a batch without creating a branch or
+  publishing. Both require an explicit mode and use dedicated validation routes only.
+- A keyed GQ `insert` refuses an existing key. Review mutations before upgrading. An explicit
+  null in an `upsert` clears a nullable field.
 
 ## 0.18.0
 

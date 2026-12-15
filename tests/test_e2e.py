@@ -305,16 +305,16 @@ async def test_export_streams_ndjson(og: Omnigraph) -> None:
     assert all(r.get("type") == "Person" for r in rows)
 
 
-async def test_load_ndjson_and_diff(og: Omnigraph) -> None:
+async def test_load_ndjson_replace_and_diff(og: Omnigraph) -> None:
     await og.branches.create("sdk_load")
     records = '{"type":"Company","data":{"name":"Loaded"}}\nbad line\n'
     with pytest.raises(BadRequestError):
         await og.load_ndjson(
-            records, branch="sdk_load", on_error="skip", max_rejected=0
+            records, branch="sdk_load", mode="replace", on_error="skip", max_rejected=0
         )
     assert not (await og.diff("main", "sdk_load"))["changes"]
     out = await og.load_ndjson(
-        records, branch="sdk_load", mode="merge", on_error="skip", max_rejected=1
+        records, branch="sdk_load", mode="replace", on_error="skip", max_rejected=1
     )
     assert out["status"] == "published" and out["total_entities"] == 1
     assert out["rejected_count"] == 1 and out["rejected"][0]["line"] == 2
@@ -325,7 +325,9 @@ async def test_load_ndjson_and_diff(og: Omnigraph) -> None:
     assert status["graph_branch"] == "sdk_load"
     assert status["graph_manifest_version"] == out["commit"]["graph_manifest_version"]
     assert any(i["type_key"] == "node:Company" for i in status["indexes"])
-    rejected = await og.load_ndjson("bad line", branch="sdk_load", on_error="skip")
+    rejected = await og.load_ndjson(
+        "bad line", branch="sdk_load", mode="replace", on_error="skip"
+    )
     assert rejected["status"] == "nothing_published" and rejected["commit"] is None
     assert rejected["rejected_count"] == 1
     after = await og.query(COUNT, branch="sdk_load")
@@ -335,12 +337,58 @@ async def test_load_ndjson_and_diff(og: Omnigraph) -> None:
     await og.branches.delete("sdk_load")
 
 
-async def test_load_json_reports_publication(og: Omnigraph) -> None:
-    out = await og.load('{"type":"Company","data":{"name":"JSON"}}\n')
+async def test_load_json_append_reports_publication(og: Omnigraph) -> None:
+    out = await og.load('{"type":"Company","data":{"name":"JSON"}}\n', mode="append")
     assert out["status"] == "published" and out["commit"] is not None
     assert out["total_entities"] == 1 and out["rejected_count"] == 0
     after = await og.query(COUNT)
     assert after["graph_commit_id"] == out["commit"]["graph_commit_id"]
+
+
+async def test_load_checks_never_publish_or_create_a_branch(og: Omnigraph) -> None:
+    row = '{"type":"Person","data":{"name":"check only"}}'
+    before = await og.query(COUNT)
+    body = await og.check_load(row, mode="append", branch="sdk_check", from_="main")
+    raw = await og.check_load_ndjson(
+        row + "\nbad line", mode="upsert", on_error="skip", max_rejected=1
+    )
+    for report in (body, raw):
+        assert report["status"] == "checked" and report["commit"] is None
+        assert report["branch_created"] is False and report["total_entities"] == 1
+    assert raw["rejected_count"] == 1 and raw["rejected"][0]["line"] == 2
+    assert "sdk_check" not in await og.branches.list()
+    after = await og.query(COUNT)
+    assert before["graph_commit_id"] == after["graph_commit_id"]
+    assert before["rows"] == after["rows"]
+
+
+async def test_upsert_preserves_omissions_and_replace_clears_them(
+    og: Omnigraph,
+) -> None:
+    name_only = '{"type":"Person","data":{"name":"load modes"}}'
+    with_city = '{"type":"Person","data":{"name":"load modes","city":"Rome"}}'
+    clear_city = '{"type":"Person","data":{"name":"load modes","city":null}}'
+    mixed = (
+        '{"type":"Person","data":{"name":"also valid"}}\n'
+        '{"type":"Person","data":{"name":"load modes","city":42}}'
+    )
+    query = 'query q() { match { $p: Person { name: "load modes" } } return { $p.name, $p.city } }'
+    await og.load(with_city, mode="append")
+    for load in (og.load_ndjson, og.load):
+        head = (await og.query(query))["graph_commit_id"]
+        with pytest.raises(BadRequestError):
+            await load(mixed, mode="upsert")
+        assert (await og.query(query))["graph_commit_id"] == head
+        await load(name_only, mode="upsert")
+        assert (await og.query(query))["rows"] == [
+            {"p.name": "load modes", "p.city": "Rome"}
+        ]
+        await load(clear_city, mode="upsert")
+        assert (await og.query(query))["rows"] == [{"p.name": "load modes"}]
+        await load(with_city, mode="upsert")
+        await load(name_only, mode="replace")
+        assert (await og.query(query))["rows"] == [{"p.name": "load modes"}]
+        await load(with_city, mode="replace")
 
 
 async def test_stored_query_catalog_and_unknown_name(og: Omnigraph) -> None:

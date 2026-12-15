@@ -14,7 +14,7 @@ import pytest
 import omnigraph
 from omnigraph import Omnigraph, is_terminal, new_operation_id
 
-CONTRACT = {"Omnigraph-Http-Api": "0.14"}
+CONTRACT = {"Omnigraph-Http-Api": "0.15"}
 OP_ID = "01JC0000000000000000000000"
 
 
