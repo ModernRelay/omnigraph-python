@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from ._models import BranchMergeOutput, ChangeOutput, CommitOutput
 
 
 def _merge_receipt(
-    outcome: str, commit: CommitOutput | None, target: str, actor: str | None
+    outcome: str | None,
+    commit: CommitOutput | None,
+    target: str | None,
+    actor: str | None,
 ) -> bool:
     if outcome == "already_up_to_date":
         return commit is None
@@ -47,7 +52,7 @@ def valid_merge(
             return False
     else:
         if output.get("dry_run") is True or not _merge_receipt(
-            output["outcome"], commit, output["target"], output.get("actor_id")
+            output.get("outcome"), commit, output.get("target"), output.get("actor_id")
         ):
             return False
         if commit is not None:
@@ -74,9 +79,11 @@ def valid_mutation_receipt(output: ChangeOutput) -> bool:
     outcome = output.get("outcome")
     if not outcome or outcome.get("kind") != "merged":
         return True
+    fields: Mapping[str, object] = outcome
+    merge, target = fields.get("merge"), fields.get("target")
     return _merge_receipt(
-        outcome["merge"],  # type: ignore[typeddict-item]
+        merge if isinstance(merge, str) else None,
         output.get("commit"),
-        outcome["target"],  # type: ignore[typeddict-item]
+        target if isinstance(target, str) else None,
         output.get("actor_id"),
     )
